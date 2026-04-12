@@ -1,0 +1,41 @@
+Origin,Destination,Mode of Transportation,Distance btw,Route ID
+United States,China,Sea,1497,1
+China,United States,Sea,1497,2
+United States,India,Sea,3254,3
+India,United States,Sea,3254,4
+United States,Brazil,Sea,1455,5
+Brazil,United States,Sea,1455,6
+United States,Russia,Sea,1653,7
+Russia,United States,Sea,1653,8
+China,India,Sea,4035,9
+India,China,Sea,4035,10
+China,Brazil,Sea,3822,11
+Brazil,China,Sea,3822,12
+China,Russia,Sea,591,13
+Russia,China,Sea,591,14
+India,Brazil,Sea,3389,15
+Brazil,India,Sea,3389,16
+India,Russia,Sea,3531,17
+Russia,India,Sea,3531,18
+Brazil,Russia,Sea,1439,19
+Russia,Brazil,Sea,1439,20
+United States,China,Air,1497,21
+China,United States,Air,1497,22
+United States,India,Air,3254,23
+India,United States,Air,3254,24
+United States,Brazil,Air,1455,25
+Brazil,United States,Air,1455,26
+United States,Russia,Air,1653,27
+Russia,United States,Air,1653,28
+China,India,Air,4035,29
+India,China,Air,4035,30
+China,Brazil,Air,3822,31
+Brazil,China,Air,3822,32
+China,Russia,Air,591,33
+Russia,China,Air,591,34
+India,Brazil,Air,3389,35
+Brazil,India,Air,3389,36
+India,Russia,Air,3531,37
+Russia,India,Air,3531,38
+Brazil,Russia,Air,1439,39
+Russia,Brazil,Air,1439,40
