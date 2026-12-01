@@ -1,6 +1,6 @@
-# Advanced Transportation Analytics Platform
+# Transportation cost analysis
 
-A comprehensive Python platform for transportation cost analysis, optimization, and real-time monitoring with AI/ML capabilities, interactive dashboards, and REST API integration.
+Analyze transportation costs in Python, compare optimization scenarios, and explore results in the dashboard or through the API.
 
 ## Quick Start
 
