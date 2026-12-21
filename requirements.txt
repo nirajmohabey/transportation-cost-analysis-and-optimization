@@ -23,8 +23,8 @@ folium>=0.14.0
 plotly-express>=0.4.1
 
 # Security (Optional - for authentication)
-python-jose[cryptography]>=3.3.0
-passlib[bcrypt]>=1.7.4
+PyJWT>=2.10,<3
+bcrypt>=4.1
 
 # Configuration
 python-dotenv>=1.0.0

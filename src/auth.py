@@ -5,9 +5,10 @@ JWT tokens, password hashing, and role-based access control
 
 import jwt
 import bcrypt
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Union
 import os
+import secrets
 import json
 from dataclasses import dataclass
 from enum import Enum
@@ -37,7 +38,11 @@ class SecurityManager:
     """
     
     def __init__(self, secret_key: str = None, token_expiry_hours: int = 24):
-        self.secret_key = secret_key or os.getenv('SECRET_KEY', 'your-secret-key-change-in-production')
+        self.secret_key = os.getenv('SECRET_KEY') if secret_key is None else secret_key
+        if (not isinstance(self.secret_key, str) or len(self.secret_key) != 64
+                or any(c not in '0123456789abcdefABCDEF' for c in self.secret_key)
+                or len(set(self.secret_key.lower())) == 1):
+            raise ValueError("Set SECRET_KEY to a new 32-byte random key encoded as 64 hex characters.")
         self.token_expiry_hours = token_expiry_hours
         self.users_db = {}
         self.sessions = {}
@@ -186,19 +191,21 @@ class SecurityManager:
     
     def generate_token(self, user: User) -> str:
         """Generate JWT token for user"""
+        now = datetime.now(timezone.utc)
         payload = {
+            'jti': secrets.token_urlsafe(32),
             'user_id': user.user_id,
             'username': user.username,
             'role': user.role.value,
-            'exp': datetime.utcnow() + timedelta(hours=self.token_expiry_hours),
-            'iat': datetime.utcnow()
+            'exp': now + timedelta(hours=self.token_expiry_hours),
+            'iat': now
         }
         
         token = jwt.encode(payload, self.secret_key, algorithm='HS256')
         
         # Store session
         self.sessions[user.user_id] = {
-            'token': token,
+            'jti': payload['jti'],
             'user': user,
             'created_at': datetime.now()
         }
@@ -206,14 +213,19 @@ class SecurityManager:
         logger.info(f"Token generated for user: {user.username}")
         return token
     
+    def _current_user_id(self, token: str) -> Optional[str]:
+        claims = jwt.decode(token, self.secret_key, algorithms=['HS256'],
+                            options={'require': ['user_id', 'jti', 'iat', 'exp']})
+        session = self.sessions.get(claims['user_id'])
+        if session and secrets.compare_digest(session['jti'], claims['jti']):
+            return claims['user_id']
+        return None
+
     def verify_token(self, token: str) -> Optional[User]:
         """Verify JWT token and return user"""
         try:
-            payload = jwt.decode(token, self.secret_key, algorithms=['HS256'])
-            user_id = payload['user_id']
-            
-            # Check if session exists
-            if user_id not in self.sessions:
+            user_id = self._current_user_id(token)
+            if user_id is None:
                 return None
             
             # Check if user still exists and is active
@@ -238,10 +250,8 @@ class SecurityManager:
     def revoke_token(self, token: str) -> bool:
         """Revoke a token"""
         try:
-            payload = jwt.decode(token, self.secret_key, algorithms=['HS256'])
-            user_id = payload['user_id']
-            
-            if user_id in self.sessions:
+            user_id = self._current_user_id(token)
+            if user_id is not None:
                 del self.sessions[user_id]
                 logger.info(f"Token revoked for user: {user_id}")
                 return True

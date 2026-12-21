@@ -111,3 +111,11 @@ Transportation Cost Analysis and Optimization/
 ---
 
 **Advanced Transportation Analytics Platform - Where AI meets Logistics!**
+
+## Optional authentication
+
+Before using the Python authentication module, generate a fresh deployment key
+with Python's `secrets.token_hex(32)` and supply it as `SECRET_KEY` through your
+secret store. Keep it out of source control. Restart with a new key when upgrading.
+Users will need to sign in again. Only the latest sign-in per user is valid, and
+the session registry is local to one process.
