@@ -4,7 +4,7 @@ import secrets
 import unittest
 from unittest.mock import patch
 
-from src.auth import SecurityManager, User, UserRole
+from src.auth import SecurityManager, User, UserRole, require_role
 
 
 class AuthenticationTests(unittest.TestCase):
@@ -29,3 +29,31 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIsNone(manager.verify_token(current))
         manager.generate_token(user)
         self.assertIsNone(manager.verify_token(current))
+
+
+def test_role_guard_requires_active_verified_session(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.chdir(tmp_path)
+    secret = secrets.token_hex(32)
+    manager = SecurityManager(secret)
+    password = secrets.token_urlsafe()
+    manager.create_user("reviewer", "reviewer@example.org", password, UserRole.VIEWER)
+    manager = SecurityManager(secret)
+    assert manager.authenticate_user("reviewer", "x" * 73) is None
+    user = manager.authenticate_user("reviewer", password)
+    token = manager.generate_token(user)
+    calls = []
+
+    @require_role(UserRole.ANALYST)
+    def report(value):
+        calls.append(value)
+
+    with pytest.raises(PermissionError):
+        report(1, security_manager=manager, token=token)
+    manager.update_user_role(user.user_id, UserRole.ANALYST)
+    report(2, security_manager=manager, token=token)
+    manager.deactivate_user(user.user_id)
+    with pytest.raises(PermissionError):
+        report(3, security_manager=manager, token=token)
+    assert calls == [2]

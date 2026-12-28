@@ -1,308 +1,293 @@
-"""
-Advanced Machine Learning Cost Prediction Module
-Uses multiple ML algorithms for accurate cost forecasting and optimization
+"""Estimate offer prices from the five fields a customer knows before a quote.
+
+The bundled synthetic offers use one fixed price per km for each service. With
+a quoted rate, distance times rate gives the exact cost and no model is needed.
 """
 
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.linear_model import LinearRegression, Ridge, Lasso
-from sklearn.svm import SVR
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-import xgboost as xgb
-import lightgbm as lgb
+from itertools import product
+from pathlib import Path
+
 import joblib
-import os
-from typing import Dict, List, Tuple, Optional
-import warnings
-warnings.filterwarnings('ignore')
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+CATEGORIES = ("Origin", "Destination", "Service Level", "Mode of Transportation")
+FEATURES = (*CATEGORIES, "Distance btw")
+
+
+class _ServiceRateRegressor(RegressorMixin, BaseEstimator):
+    """Learn the mean price per km for each service from the fit partition only."""
+
+    def fit(self, X, y):
+        rates = y / X["Distance btw"]
+        self.rates_ = rates.groupby(X["Service Level"], observed=True).mean()
+        # A validation fold can contain a service missing from its training fold.
+        self.fallback_ = rates.mean()
+        return self
+
+    def predict(self, X):
+        rates = X["Service Level"].map(self.rates_).fillna(self.fallback_)
+        return (rates * X["Distance btw"]).to_numpy()
+
+
+def _candidates() -> dict:
+    encoder = ColumnTransformer(
+        [
+            ("categories", OneHotEncoder(handle_unknown="ignore"), list(CATEGORIES)),
+            ("distance", "passthrough", ["Distance btw"]),
+        ],
+        verbose_feature_names_out=False,
+    )
+    forest = RandomForestRegressor(n_estimators=40, random_state=42)
+    return {
+        "baseline": DummyRegressor(strategy="mean"),
+        "service_rate": _ServiceRateRegressor(),
+        "random_forest": Pipeline([("encode", encoder), ("model", forest)]),
+    }
+
+
+def _numeric(values: pd.Series) -> pd.Series:
+    if (
+        values.dtype.kind not in "iuf"
+        or values.isna().any()
+        or not np.isfinite(values).all()
+    ):
+        raise ValueError(f"{values.name} must contain finite numbers")
+    return values.astype(float)
+
+
+def _route_groups(X: pd.DataFrame, ids: pd.Series) -> np.ndarray:
+    """Keep each route ID, its reverse, and other modes on that pair together."""
+    numeric_ids = _numeric(ids)
+    if (numeric_ids <= 0).any() or (numeric_ids % 1 != 0).any():
+        raise ValueError("Route ID must contain positive integers")
+    routes = X.drop(columns="Service Level").groupby(ids, observed=True)
+    if (routes.nunique() > 1).any().any():
+        raise ValueError(
+            "Each Route ID must describe a single route, mode and distance"
+        )
+    pairs = [
+        tuple(sorted((origin.casefold(), destination.casefold())))
+        for origin, destination in zip(X["Origin"], X["Destination"])
+    ]
+    groups, labels = pd.factorize(pd.Series(pairs), sort=True)
+    if len(labels) < 3:
+        raise ValueError(
+            "Need at least 3 distinct endpoint pairs for grouped validation"
+        )
+    return groups
+
 
 class AdvancedCostPredictor:
-    """
-    Advanced ML-based cost prediction system with multiple algorithms
-    """
-    
-    def __init__(self, model_dir: str = "models/ml/"):
-        self.model_dir = model_dir
-        os.makedirs(model_dir, exist_ok=True)
-        
+    """Compare models using grouped validation, then report unseen-pair errors."""
+
+    def __init__(self, model_dir: str | Path = "models/ml/"):
+        self.model_dir = Path(model_dir)
         self.models = {}
-        self.scalers = {}
-        self.encoders = {}
-        self.feature_importance = {}
-        self.model_scores = {}
-        
-        # Initialize models
-        self._initialize_models()
-    
-    def _initialize_models(self):
-        """Initialize multiple ML models for ensemble prediction"""
-        self.models = {
-            'random_forest': RandomForestRegressor(
-                n_estimators=100, 
-                max_depth=10, 
-                random_state=42,
-                n_jobs=-1
-            ),
-            'gradient_boosting': GradientBoostingRegressor(
-                n_estimators=100,
-                max_depth=6,
-                learning_rate=0.1,
-                random_state=42
-            ),
-            'xgboost': xgb.XGBRegressor(
-                n_estimators=100,
-                max_depth=6,
-                learning_rate=0.1,
-                random_state=42,
-                n_jobs=-1
-            ),
-            'lightgbm': lgb.LGBMRegressor(
-                n_estimators=100,
-                max_depth=6,
-                learning_rate=0.1,
-                random_state=42,
-                n_jobs=-1,
-                verbose=-1
-            ),
-            'ridge': Ridge(alpha=1.0),
-            'lasso': Lasso(alpha=0.1),
-            'svr': SVR(kernel='rbf', C=1.0, gamma='scale')
+        self.metrics = {}
+        self.best_model = None
+        self.split_summary = {}
+        self._supported = {}
+
+    @staticmethod
+    def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
+        """Validate and select only fields that will also be available at inference."""
+        if not isinstance(df, pd.DataFrame) or df.empty or not df.columns.is_unique:
+            raise ValueError("Expected a non-empty DataFrame with unique column names")
+        missing = set(FEATURES).difference(df.columns)
+        if missing:
+            raise ValueError(f"Missing input columns: {sorted(missing)}")
+        X = df[list(FEATURES)].copy()
+        for column in CATEGORIES:
+            if not all(isinstance(value, str) and value.strip() for value in X[column]):
+                raise ValueError(f"{column} must contain non-blank text")
+            X[column] = X[column].str.strip()
+        if X["Origin"].str.casefold().eq(X["Destination"].str.casefold()).any():
+            raise ValueError("Origin and Destination must differ")
+        X["Distance btw"] = _numeric(X["Distance btw"])
+        if (X["Distance btw"] <= 0).any():
+            raise ValueError("Distance btw must be positive")
+        return X
+
+    def train_models(self, df: pd.DataFrame, target_col: str = "Total_Cost") -> dict:
+        """Select by grouped CV MAE on training data, retaining the evaluated fits."""
+        X = self.prepare_features(df)
+        if "Route ID" not in df or target_col not in df:
+            raise ValueError(f"Training requires Route ID and {target_col}")
+        if target_col in FEATURES or target_col == "Route ID":
+            raise ValueError("The target must be separate from the input fields")
+        y = _numeric(df[target_col])
+        if (y < 0).any():
+            raise ValueError(f"{target_col} must be non-negative")
+
+        ids = df["Route ID"]
+        groups = _route_groups(X, ids)
+        split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+        train, test = next(split.split(X, groups=groups))
+        train_groups = groups[train]
+        X_train, y_train = X.iloc[train], y.iloc[train]
+        supported = {
+            key: set(X_train[key])
+            for key in ("Service Level", "Mode of Transportation")
         }
-    
-    def prepare_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Advanced feature engineering for cost prediction"""
-        feature_df = df.copy()
-        
-        # Distance-based features
-        feature_df['distance_log'] = np.log1p(feature_df['Distance btw'])
-        feature_df['distance_squared'] = feature_df['Distance btw'] ** 2
-        
-        # Service level encoding
-        if 'Service Level' in feature_df.columns:
-            service_encoder = LabelEncoder()
-            feature_df['service_encoded'] = service_encoder.fit_transform(feature_df['Service Level'])
-            self.encoders['service'] = service_encoder
-        
-        # Transportation mode encoding
-        if 'Mode of Transportation' in feature_df.columns:
-            mode_encoder = LabelEncoder()
-            feature_df['mode_encoded'] = mode_encoder.fit_transform(feature_df['Mode of Transportation'])
-            self.encoders['mode'] = mode_encoder
-        
-        # Route complexity features
-        if 'Origin' in feature_df.columns and 'Destination' in feature_df.columns:
-            feature_df['route_complexity'] = feature_df['Origin'].apply(len) + feature_df['Destination'].apply(len)
-            feature_df['is_international'] = (feature_df['Origin'] != feature_df['Destination']).astype(int)
-        
-        # Time-based features (if date columns exist)
-        if 'Date' in feature_df.columns:
-            feature_df['Date'] = pd.to_datetime(feature_df['Date'])
-            feature_df['day_of_week'] = feature_df['Date'].dt.dayofweek
-            feature_df['month'] = feature_df['Date'].dt.month
-            feature_df['quarter'] = feature_df['Date'].dt.quarter
-            feature_df['is_weekend'] = (feature_df['day_of_week'] >= 5).astype(int)
-        
-        # Company-based features
-        if 'Company ID' in feature_df.columns:
-            company_stats = feature_df.groupby('Company ID')['Total_Cost'].agg(['mean', 'std', 'count'])
-            feature_df = feature_df.merge(company_stats, on='Company ID', suffixes=('', '_company'))
-        
-        return feature_df
-    
-    def train_models(self, df: pd.DataFrame, target_col: str = 'Total_Cost') -> Dict:
-        """Train all ML models with advanced optimization"""
-        
-        # Prepare features
-        feature_df = self.prepare_features(df)
-        
-        # Select features for training
-        feature_columns = [col for col in feature_df.columns 
-                          if col not in [target_col, 'Origin', 'Destination', 'Date', 'Service Level', 'Mode of Transportation']]
-        
-        X = feature_df[feature_columns].fillna(0)
-        y = feature_df[target_col]
-        
-        # Split data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42
-        )
-        
-        # Scale features
-        scaler = StandardScaler()
-        X_train_scaled = scaler.fit_transform(X_train)
-        X_test_scaled = scaler.transform(X_test)
-        self.scalers['main'] = scaler
-        
-        results = {}
-        
-        for name, model in self.models.items():
-            print(f"Training {name}...")
-            
-            try:
-                # Use scaled features for models that benefit from scaling
-                if name in ['ridge', 'lasso', 'svr']:
-                    model.fit(X_train_scaled, y_train)
-                    y_pred = model.predict(X_test_scaled)
-                else:
-                    model.fit(X_train, y_train)
-                    y_pred = model.predict(X_test)
-                
-                # Calculate metrics
-                mae = mean_absolute_error(y_test, y_pred)
-                mse = mean_squared_error(y_test, y_pred)
-                r2 = r2_score(y_test, y_pred)
-                rmse = np.sqrt(mse)
-                
-                results[name] = {
-                    'mae': mae,
-                    'mse': mse,
-                    'r2': r2,
-                    'rmse': rmse,
-                    'predictions': y_pred
-                }
-                
-                self.model_scores[name] = r2
-                
-                # Feature importance (for tree-based models)
-                if hasattr(model, 'feature_importances_'):
-                    self.feature_importance[name] = dict(zip(
-                        feature_columns, model.feature_importances_
-                    ))
-                
-                # Save model
-                model_path = os.path.join(self.model_dir, f"{name}_model.pkl")
-                joblib.dump(model, model_path)
-                
-                print(f"{name} - R²: {r2:.4f}, RMSE: ${rmse:.2f}")
-                
-            except Exception as e:
-                print(f"Error training {name}: {e}")
-                results[name] = {'error': str(e)}
-        
-        # Save scalers and encoders
-        joblib.dump(self.scalers, os.path.join(self.model_dir, 'scalers.pkl'))
-        joblib.dump(self.encoders, os.path.join(self.model_dir, 'encoders.pkl'))
-        
-        return results
-    
-    def predict_cost(self, features: Dict, model_name: str = 'best') -> Dict:
-        """Predict cost using trained models"""
-        
-        if model_name == 'best':
-            model_name = max(self.model_scores, key=self.model_scores.get)
-        
+        for field, values in supported.items():
+            if not X.iloc[test][field].isin(values).all():
+                raise ValueError(f"Held-out {field} values are missing from training")
+
+        n_groups = len(np.unique(train_groups))
+        folds = GroupKFold(n_splits=min(4, n_groups))
+        models = _candidates()
+        cv_mae = {}
+        for name, model in models.items():
+            scores = cross_val_score(
+                model,
+                X_train,
+                y_train,
+                groups=train_groups,
+                cv=folds,
+                scoring="neg_mean_absolute_error",
+                error_score="raise",
+            )
+            cv_mae[name] = float(-scores.mean())
+        best_model = min(cv_mae, key=cv_mae.get)
+
+        X_test, y_test = X.iloc[test], y.iloc[test]
+        metrics = {}
+        for name, model in models.items():
+            model.fit(X_train, y_train)
+            predictions = model.predict(X_test)
+            mse = float(mean_squared_error(y_test, predictions))
+            metrics[name] = {
+                "cv_mae": cv_mae[name],
+                "mae": float(mean_absolute_error(y_test, predictions)),
+                "mse": mse,
+                "rmse": mse**0.5,
+                "r2": float(r2_score(y_test, predictions))
+                if y_test.nunique() > 1
+                else None,
+            }
+
+        self.models = models
+        self.best_model = best_model
+        self.metrics = metrics
+        self._supported = supported
+        self.split_summary = {
+            "train_rows": len(train),
+            "test_rows": len(test),
+            "train_groups": n_groups,
+            "test_groups": len(np.unique(groups[test])),
+            "train_route_ids": ids.iloc[train].unique().tolist(),
+            "test_route_ids": ids.iloc[test].unique().tolist(),
+        }
+        return metrics
+
+    def predict_cost(self, features: dict, model_name: str = "best") -> dict:
+        """Estimate a price for a known service and mode, allowing new locations."""
+        if not self.models:
+            raise RuntimeError("Train or load models before prediction")
+        if model_name == "best":
+            model_name = self.best_model
         if model_name not in self.models:
-            raise ValueError(f"Model {model_name} not found")
-        
-        # Load model if not in memory
-        model_path = os.path.join(self.model_dir, f"{model_name}_model.pkl")
-        if os.path.exists(model_path):
-            model = joblib.load(model_path)
-        else:
-            model = self.models[model_name]
-        
-        # Prepare features
-        feature_df = pd.DataFrame([features])
-        feature_df = self.prepare_features(feature_df)
-        
-        # Select same features as training
-        feature_columns = [col for col in feature_df.columns 
-                          if col not in ['Origin', 'Destination', 'Date', 'Service Level', 'Mode of Transportation']]
-        
-        X = feature_df[feature_columns].fillna(0)
-        
-        # Scale features if needed
-        if model_name in ['ridge', 'lasso', 'svr']:
-            scaler_path = os.path.join(self.model_dir, 'scalers.pkl')
-            if os.path.exists(scaler_path):
-                scalers = joblib.load(scaler_path)
-                X = scalers['main'].transform(X)
-        
-        # Make prediction
-        prediction = model.predict(X)[0]
-        
+            raise ValueError(f"Unknown model: {model_name}")
+        if not isinstance(features, dict) or set(features) != set(FEATURES):
+            raise ValueError(f"Prediction requires exactly these fields: {FEATURES}")
+        X = self.prepare_features(pd.DataFrame([features]))
+        for column, supported in self._supported.items():
+            if X.at[0, column] not in supported:
+                raise ValueError(f"Unknown {column}. Choose from {sorted(supported)}")
+        prediction = float(self.models[model_name].predict(X)[0])
+        if not np.isfinite(prediction) or prediction < 0:
+            raise ValueError("Model returned an invalid price")
         return {
-            'predicted_cost': prediction,
-            'model_used': model_name,
-            'confidence': self.model_scores.get(model_name, 0),
-            'features_used': len(feature_columns)
+            "predicted_cost": prediction,
+            "model_used": model_name,
+            "features_used": len(FEATURES),
         }
-    
-    def optimize_route(self, origin: str, destination: str, 
-                      available_modes: List[str], 
-                      available_services: List[str]) -> Dict:
-        """Route optimization using ML predictions"""
-        
-        # Generate all possible combinations
-        combinations = []
-        for mode in available_modes:
-            for service in available_services:
-                combinations.append({
-                    'Origin': origin,
-                    'Destination': destination,
-                    'Mode of Transportation': mode,
-                    'Service Level': service,
-                    'Distance btw': np.random.randint(500, 5000)  # Mock distance
-                })
-        
-        # Predict costs for all combinations
-        predictions = []
-        for combo in combinations:
-            pred = self.predict_cost(combo)
-            combo['predicted_cost'] = pred['predicted_cost']
-            combo['confidence'] = pred['confidence']
-            predictions.append(combo)
-        
-        # Sort by cost and confidence
-        predictions.sort(key=lambda x: (x['predicted_cost'], -x['confidence']))
-        
+
+    def optimize_route(
+        self,
+        origin: str,
+        destination: str,
+        available_modes: list[str],
+        available_services: list[str],
+        distance_km: float,
+    ) -> dict:
+        """Compare estimates at one supplied distance. Savings are a modeled spread."""
+        if not available_modes or not available_services:
+            raise ValueError("Provide at least one mode and service")
+        options = []
+        for mode, service in product(available_modes, available_services):
+            fields = {
+                "Origin": origin,
+                "Destination": destination,
+                "Mode of Transportation": mode,
+                "Service Level": service,
+                "Distance btw": distance_km,
+            }
+            options.append({**fields, **self.predict_cost(fields)})
+        options.sort(key=lambda option: option["predicted_cost"])
         return {
-            'best_option': predictions[0],
-            'all_options': predictions,
-            'cost_savings': predictions[-1]['predicted_cost'] - predictions[0]['predicted_cost'],
-            'recommendations': predictions[:3]
+            "best_option": options[0],
+            "all_options": options,
+            "cost_savings": options[-1]["predicted_cost"]
+            - options[0]["predicted_cost"],
+            "recommendations": options[:3],
         }
-    
-    def get_feature_importance(self, model_name: str = 'random_forest') -> Dict:
-        """Get feature importance for model interpretability"""
-        if model_name in self.feature_importance:
-            return dict(sorted(
-                self.feature_importance[model_name].items(),
-                key=lambda x: x[1], reverse=True
-            ))
-        return {}
-    
-    def get_model_performance(self) -> Dict:
-        """Get performance metrics for all models"""
-        return self.model_scores
-    
-    def load_trained_models(self):
-        """Load pre-trained models from disk"""
-        for name in self.models.keys():
-            model_path = os.path.join(self.model_dir, f"{name}_model.pkl")
-            if os.path.exists(model_path):
-                self.models[name] = joblib.load(model_path)
-        
-        # Load scalers and encoders
-        scaler_path = os.path.join(self.model_dir, 'scalers.pkl')
-        encoder_path = os.path.join(self.model_dir, 'encoders.pkl')
-        
-        if os.path.exists(scaler_path):
-            self.scalers = joblib.load(scaler_path)
-        if os.path.exists(encoder_path):
-            self.encoders = joblib.load(encoder_path)
 
-def main():
-    """Example usage of the Advanced Cost Predictor"""
-    print("Advanced Machine Learning Cost Predictor")
-    print("=" * 50)
-    
-    # This would typically load real data
-    print("ML module loaded successfully!")
-    print("Use AdvancedCostPredictor class for cost prediction and optimization.")
+    def get_feature_importance(self, model_name: str = "random_forest") -> dict:
+        if model_name != "random_forest" or model_name not in self.models:
+            return {}
+        forest = self.models[model_name]
+        names = forest["encode"].get_feature_names_out()
+        weights = zip(names, forest["model"].feature_importances_)
+        return dict(sorted(weights, key=lambda pair: pair[1], reverse=True))
 
-if __name__ == "__main__":
-    main()
+    def get_model_performance(self) -> dict:
+        """Return held-out R² by model. Constant test targets have no defined R²."""
+        return {name: scores["r2"] for name, scores in self.metrics.items()}
+
+    def save_models(self) -> Path:
+        """Persist fitted estimators and selection together, only on explicit request."""
+        if not self.models:
+            raise RuntimeError("Train models before saving")
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        path = self.model_dir / "predictor.joblib"
+        joblib.dump(
+            {
+                "features": FEATURES,
+                "models": self.models,
+                "metrics": self.metrics,
+                "best_model": self.best_model,
+                "split_summary": self.split_summary,
+                "supported": self._supported,
+            },
+            path,
+        )
+        return path
+
+    def load_trained_models(self) -> None:
+        """Load only your own trusted local files. Joblib can execute arbitrary code."""
+        bundle = joblib.load(self.model_dir / "predictor.joblib")
+        mappings = ("models", "metrics", "split_summary", "supported")
+        if (
+            not isinstance(bundle, dict)
+            or bundle.get("features") != FEATURES
+            or not all(isinstance(bundle.get(key), dict) for key in mappings)
+            or bundle.get("best_model") not in bundle["models"]
+            or bundle["metrics"].keys() != bundle["models"].keys()
+            or set(bundle["supported"]) != {"Service Level", "Mode of Transportation"}
+        ):
+            raise ValueError("Incompatible cost prediction model")
+        self.models = bundle["models"]
+        self.metrics = bundle["metrics"]
+        self.best_model = bundle["best_model"]
+        self.split_summary = bundle["split_summary"]
+        self._supported = bundle["supported"]

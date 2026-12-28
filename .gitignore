@@ -42,3 +42,16 @@ output/reports/*.txt
 # Keep directory structure
 !output/visualizations/.gitkeep
 !output/reports/.gitkeep
+
+# Local test runs and generated examples
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.log
+output/advanced_visualizations/
+output/sample_data/
+models/ml/
+config/*.json
+.env
+.streamlit/secrets.toml

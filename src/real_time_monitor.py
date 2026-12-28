@@ -7,26 +7,12 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 import threading
-import time
 import json
 import os
-from typing import Dict, List, Callable, Optional
-import smtplib
-from email.mime.text import MimeText
-from email.mime.multipart import MimeMultipart
+from typing import Dict, Callable, Optional
 import logging
 from dataclasses import dataclass
 from enum import Enum
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('logs/monitoring.log'),
-        logging.StreamHandler()
-    ]
-)
 
 class AlertLevel(Enum):
     INFO = "info"
@@ -56,6 +42,7 @@ class RealTimeMonitor:
         self.metrics_history = {}
         self.is_monitoring = False
         self.monitor_thread = None
+        self._stop = threading.Event()
         self.logger = logging.getLogger(__name__)
         
         # Alert thresholds
@@ -67,17 +54,15 @@ class RealTimeMonitor:
             'savings_opportunity_threshold': 500.0  # Alert if savings opportunity > $500
         }
         
+        self.update_thresholds(self.config.get("thresholds", {}))
+
         # Notification settings
         self.notification_settings = {
-            'email_enabled': True,
-            'email_recipients': ['admin@company.com', 'analyst@company.com'],
+            'email_enabled': False,
             'slack_enabled': False,
             'slack_webhook': None
         }
         
-        # Create logs directory
-        os.makedirs('logs', exist_ok=True)
-    
     def _load_config(self, config_file: str) -> Dict:
         """Load monitoring configuration"""
         if os.path.exists(config_file):
@@ -91,6 +76,9 @@ class RealTimeMonitor:
             self.logger.warning("Monitoring already running")
             return
         
+        if not callable(data_source) or not np.isfinite(interval) or interval <= 0:
+            raise ValueError("A callable source and a positive polling interval are required")
+        self._stop.clear()
         self.is_monitoring = True
         self.monitor_thread = threading.Thread(
             target=self._monitor_loop,
@@ -103,7 +91,8 @@ class RealTimeMonitor:
     def stop_monitoring(self):
         """Stop real-time monitoring"""
         self.is_monitoring = False
-        if self.monitor_thread:
+        self._stop.set()
+        if self.monitor_thread and self.monitor_thread is not threading.current_thread():
             self.monitor_thread.join()
         self.logger.info("Real-time monitoring stopped")
     
@@ -126,7 +115,7 @@ class RealTimeMonitor:
                 # Clean old alerts
                 self._cleanup_old_alerts()
                 
-                time.sleep(interval)
+                self._stop.wait(interval)
                 
             except Exception as e:
                 self.logger.error(f"Error in monitoring loop: {e}")
@@ -137,7 +126,7 @@ class RealTimeMonitor:
                     float('nan'),
                     0
                 )
-                time.sleep(interval)
+                self._stop.wait(interval)
     
     def _check_cost_anomalies(self, data: pd.DataFrame):
         """Check for cost anomalies using statistical methods"""
@@ -164,6 +153,8 @@ class RealTimeMonitor:
         # Check for significant cost increases
         if len(self.metrics_history.get('cost_history', [])) > 0:
             previous_mean = self.metrics_history['cost_history'][-1]
+            if previous_mean <= 0:
+                return
             cost_increase = ((mean_cost - previous_mean) / previous_mean) * 100
             
             if cost_increase > self.thresholds['cost_increase_percentage']:
@@ -262,7 +253,7 @@ class RealTimeMonitor:
         if 'timestamp' in data.columns or 'Date' in data.columns:
             timestamp_col = 'timestamp' if 'timestamp' in data.columns else 'Date'
             latest_timestamp = pd.to_datetime(data[timestamp_col]).max()
-            time_diff = datetime.now() - latest_timestamp
+            time_diff = pd.Timestamp.now(tz=latest_timestamp.tz) - latest_timestamp
             
             if time_diff > timedelta(hours=2):  # Data older than 2 hours
                 self._create_alert(
@@ -277,39 +268,18 @@ class RealTimeMonitor:
         """Update metrics history for trend analysis"""
         current_time = datetime.now()
         
-        if not data.empty:
-            # Update cost history
-            if 'Total_Cost' in data.columns:
-                if 'cost_history' not in self.metrics_history:
-                    self.metrics_history['cost_history'] = []
-                    self.metrics_history['cost_timestamps'] = []
-                
-                self.metrics_history['cost_history'].append(data['Total_Cost'].mean())
-                self.metrics_history['cost_timestamps'].append(current_time)
-                
-                # Keep only last 24 hours of data
-                cutoff_time = current_time - timedelta(hours=24)
-                valid_indices = [
-                    i for i, ts in enumerate(self.metrics_history['cost_timestamps'])
-                    if ts > cutoff_time
-                ]
-                
-                self.metrics_history['cost_history'] = [
-                    self.metrics_history['cost_history'][i] for i in valid_indices
-                ]
-                self.metrics_history['cost_timestamps'] = [
-                    self.metrics_history['cost_timestamps'][i] for i in valid_indices
-                ]
-            
-            # Update delay history
-            if 'Delays' in data.columns:
-                if 'delay_history' not in self.metrics_history:
-                    self.metrics_history['delay_history'] = []
-                    self.metrics_history['delay_timestamps'] = []
-                
-                self.metrics_history['delay_history'].append(data['Delays'].mean())
-                self.metrics_history['delay_timestamps'].append(current_time)
-    
+        cutoff_time = current_time - timedelta(hours=24)
+        for key, column in (("cost", "Total_Cost"), ("delay", "Delays")):
+            if column not in data or data.empty:
+                continue
+            history = self.metrics_history.setdefault(f"{key}_history", [])
+            times = self.metrics_history.setdefault(f"{key}_timestamps", [])
+            history.append(data[column].mean())
+            times.append(current_time)
+            while times and times[0] <= cutoff_time:
+                times.pop(0)
+                history.pop(0)
+
     def _create_alert(self, level: AlertLevel, message: str, 
                      metric_name: str, current_value: float, 
                      threshold: float, route_id: str = None, 
@@ -347,44 +317,9 @@ class RealTimeMonitor:
             self._send_slack_alert(alert)
     
     def _send_email_alert(self, alert: Alert):
-        """Send email notification for alerts"""
-        try:
-            msg = MimeMultipart()
-            msg['From'] = "monitoring@transportation-analytics.com"
-            msg['To'] = ", ".join(self.notification_settings['email_recipients'])
-            msg['Subject'] = f"Transportation Analytics Alert - {alert.level.value.upper()}"
-            
-            body = f"""
-Transportation Analytics Alert
+        """No mail transport is bundled, so never report a successful send."""
+        self.logger.warning("Email unavailable for %s. No mail transport configured.", alert.metric_name)
 
-Level: {alert.level.value.upper()}
-Time: {alert.timestamp.strftime('%Y-%m-%d %H:%M:%S')}
-Message: {alert.message}
-Metric: {alert.metric_name}
-Current Value: {alert.current_value}
-Threshold: {alert.threshold}
-Route ID: {alert.route_id or 'N/A'}
-Company ID: {alert.company_id or 'N/A'}
-
-Please investigate this issue immediately.
-
-Transportation Analytics Monitoring System
-            """
-            
-            msg.attach(MimeText(body, 'plain'))
-            
-            # Note: In production, configure SMTP settings
-            # server = smtplib.SMTP('smtp.gmail.com', 587)
-            # server.starttls()
-            # server.login("your_email", "your_password")
-            # server.send_message(msg)
-            # server.quit()
-            
-            self.logger.info(f"Email alert sent for {alert.metric_name}")
-            
-        except Exception as e:
-            self.logger.error(f"Failed to send email alert: {e}")
-    
     def _send_slack_alert(self, alert: Alert):
         """Send Slack notification for alerts"""
         try:
@@ -395,7 +330,7 @@ Transportation Analytics Monitoring System
                 return
             
             payload = {
-                "text": f"🚨 Transportation Analytics Alert",
+                "text": "Transportation Analytics Alert",
                 "attachments": [
                     {
                         "color": "danger" if alert.level == AlertLevel.CRITICAL else "warning",
@@ -410,13 +345,13 @@ Transportation Analytics Monitoring System
                 ]
             }
             
-            response = requests.post(webhook_url, json=payload)
+            response = requests.post(webhook_url, json=payload, timeout=10)
             response.raise_for_status()
             
             self.logger.info(f"Slack alert sent for {alert.metric_name}")
             
         except Exception as e:
-            self.logger.error(f"Failed to send Slack alert: {e}")
+            self.logger.error("Slack alert failed (%s)", type(e).__name__)
     
     def _cleanup_old_alerts(self):
         """Remove alerts older than 24 hours"""
@@ -486,7 +421,7 @@ Transportation Analytics Monitoring System
     def update_notification_settings(self, new_settings: Dict):
         """Update notification settings"""
         self.notification_settings.update(new_settings)
-        self.logger.info(f"Updated notification settings: {new_settings}")
+        self.logger.info("Updated notification settings")
 
 def main():
     """Example usage of Real-time Monitor"""
@@ -497,7 +432,7 @@ def main():
     print("- Performance threshold monitoring")
     print("- Savings opportunity alerts")
     print("- System health monitoring")
-    print("- Email and Slack notifications")
+    print("- Optional Slack notifications")
     print("- Historical metrics tracking")
     print("- Configurable thresholds and settings")
 

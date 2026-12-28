@@ -6,7 +6,8 @@ JWT tokens, password hashing, and role-based access control
 import jwt
 import bcrypt
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Union
+from functools import wraps
+from typing import Dict, List, Optional
 import os
 import secrets
 import json
@@ -97,12 +98,16 @@ class SecurityManager:
     
     def hash_password(self, password: str) -> str:
         """Hash password using bcrypt"""
+        if not password or len(password.encode("utf-8")) > 72:
+            raise ValueError("Passwords must contain between 1 and 72 UTF-8 bytes")
         salt = bcrypt.gensalt()
         hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
         return hashed.decode('utf-8')
     
     def verify_password(self, password: str, hashed_password: str) -> bool:
         """Verify password against hash"""
+        if not password or len(password.encode("utf-8")) > 72:
+            return False
         return bcrypt.checkpw(password.encode('utf-8'), hashed_password.encode('utf-8'))
     
     def create_user(self, username: str, email: str, password: str, role: UserRole) -> User:
@@ -354,11 +359,16 @@ class SecurityManager:
 
 # Role-based access control decorator
 def require_role(required_role: UserRole):
-    """Decorator for role-based access control"""
+    """Require a valid session from the caller's trusted SecurityManager."""
+    if not isinstance(required_role, UserRole):
+        raise ValueError("A UserRole is required")
+
     def decorator(func):
-        def wrapper(*args, **kwargs):
-            # In a real FastAPI app, you'd get the current user from the request
-            # This is a simplified version
+        @wraps(func)
+        def wrapper(*args, security_manager: SecurityManager, token: str, **kwargs):
+            user = security_manager.verify_token(token)
+            if user is None or not security_manager.check_permission(user, required_role):
+                raise PermissionError("An active session with the required role is needed")
             return func(*args, **kwargs)
         return wrapper
     return decorator
@@ -394,7 +404,6 @@ class APIKeyManager:
     
     def generate_api_key(self, user_id: str, permissions: List[str] = None) -> str:
         """Generate new API key"""
-        import secrets
         api_key = f"ta_{secrets.token_urlsafe(32)}"  # ta = transportation analytics
         
         self.api_keys[api_key] = {
@@ -420,74 +429,9 @@ class APIKeyManager:
         if api_key in self.api_keys:
             self.api_keys[api_key]['is_active'] = False
             self.save_api_keys()
-            logger.info(f"Revoked API key: {api_key[:10]}...")
+            logger.info("Revoked API key")
             return True
         return False
 
-def main():
-    """Example usage of Security Manager"""
-    print("Security and Authentication Module")
-    print("=" * 50)
-    
-    # Initialize security manager
-    security = SecurityManager()
-    
-    # Create demo users
-    try:
-        admin_user = security.create_user(
-            username="admin",
-            email="admin@company.com",
-            password="admin123",
-            role=UserRole.ADMIN
-        )
-        print(f"Created admin user: {admin_user.username}")
-        
-        analyst_user = security.create_user(
-            username="analyst",
-            email="analyst@company.com",
-            password="analyst123",
-            role=UserRole.ANALYST
-        )
-        print(f"Created analyst user: {analyst_user.username}")
-        
-        viewer_user = security.create_user(
-            username="viewer",
-            email="viewer@company.com",
-            password="viewer123",
-            role=UserRole.VIEWER
-        )
-        print(f"Created viewer user: {viewer_user.username}")
-        
-        # Test authentication
-        authenticated_user = security.authenticate_user("admin", "admin123")
-        if authenticated_user:
-            token = security.generate_token(authenticated_user)
-            print(f"Generated token for {authenticated_user.username}")
-            
-            # Test token verification
-            verified_user = security.verify_token(token)
-            if verified_user:
-                print(f"Token verified for user: {verified_user.username}")
-        
-        # API Key management
-        api_manager = APIKeyManager()
-        api_key = api_manager.generate_api_key(admin_user.user_id, ['read', 'write'])
-        print(f"Generated API key: {api_key[:20]}...")
-        
-        # Session stats
-        stats = security.get_session_stats()
-        print(f"Session stats: {stats}")
-        
-    except Exception as e:
-        print(f"Error in demo: {e}")
-    
-    print("\nFeatures available:")
-    print("- User authentication and authorization")
-    print("- JWT token management")
-    print("- Role-based access control")
-    print("- API key management")
-    print("- Password hashing and verification")
-    print("- Session management")
-
 if __name__ == "__main__":
-    main()
+    print("Import SecurityManager in local Python code. See README.md for setup.")
