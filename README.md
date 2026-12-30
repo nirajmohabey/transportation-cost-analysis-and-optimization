@@ -90,7 +90,7 @@ The dashboard is a local data explorer. It has no sign-in screen or REST server.
 python -m pip install -r requirements-dev.txt
 python -m pip check
 python -m ruff check --isolated --select E9,F .
-python -m pytest -q -W error
+python -m pytest -q
 ```
 
 The tests reconcile every carrier with the source trips, compare all 132 combinations of filters against raw CSV rows, exercise Streamlit startup and error recovery, check model leakage and reloads, and inspect generated chart and report data. The GitHub Actions workflow runs the checks on Python 3.12.
